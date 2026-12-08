@@ -29,9 +29,10 @@ WORKDIR /app
 # Create non-root user — security best practice for containers
 RUN groupadd -r techshop && useradd -r -g techshop techshop
 
-# Copy app JAR and NR config/extensions
+# Copy app JAR and extensions
+# newrelic.yml is intentionally absent — all NR config comes from env vars
+# in the K8s ConfigMap (NEW_RELIC_*). No config file needed.
 COPY --from=maven-build /build/target/techshop-backend-1.0.0.jar app.jar
-COPY backend/src/main/resources/newrelic.yml                      newrelic.yml
 COPY backend/extensions/                                           extensions/
 
 # Create log and agent mount directories

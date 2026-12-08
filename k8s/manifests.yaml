@@ -17,6 +17,28 @@ metadata:
 data:
   NEW_RELIC_APP_NAME: "TechShop-Java-Backend"
   NEW_RELIC_LOG_LEVEL: "info"
+  NEW_RELIC_LOG_FILE_NAME: "newrelic_agent.log"
+  NEW_RELIC_LOG_FILE_PATH: "/app/logs"
+  # Distributed tracing
+  NEW_RELIC_DISTRIBUTED_TRACING_ENABLED: "true"
+  # Transaction tracer
+  NEW_RELIC_TRANSACTION_TRACER_ENABLED: "true"
+  NEW_RELIC_TRANSACTION_TRACER_THRESHOLD: "200"
+  NEW_RELIC_TRANSACTION_TRACER_RECORD_SQL: "obfuscated"
+  NEW_RELIC_TRANSACTION_TRACER_EXPLAIN_THRESHOLD: "500"
+  NEW_RELIC_TRANSACTION_TRACER_EXPLAIN_ENABLED: "true"
+  # Thread profiler + JFR
+  NEW_RELIC_THREAD_PROFILER_ENABLED: "true"
+  NEW_RELIC_JFR_ENABLED: "true"
+  # Logs in context
+  NEW_RELIC_APPLICATION_LOGGING_ENABLED: "true"
+  NEW_RELIC_APPLICATION_LOGGING_FORWARDING_ENABLED: "true"
+  NEW_RELIC_APPLICATION_LOGGING_FORWARDING_MAX_SAMPLES_STORED: "10000"
+  NEW_RELIC_APPLICATION_LOGGING_LOCAL_DECORATING_ENABLED: "false"
+  # XML instrumentation hot-reload
+  NEW_RELIC_EXTENSIONS_RELOAD_MODIFIED: "true"
+  # Browser auto-inject disabled — snippet injected via nginx ConfigMap
+  NEW_RELIC_BROWSER_MONITORING_AUTO_INSTRUMENT: "false"
   SPRING_PROFILES_ACTIVE: "production"
   SERVER_PORT: "8080"
   # Micrometer OTLP — DigiCert lesson: NOT micrometer-registry-new-relic
@@ -151,7 +173,6 @@ spec:
             - name: JAVA_TOOL_OPTIONS
               value: >-
                 -javaagent:/newrelic-agent/newrelic.jar
-                -Dnewrelic.config.file=/app/newrelic.yml
                 -Dnewrelic.config.labels.pod_name=$(MY_POD_NAME)
                 -Dnewrelic.config.labels.node_name=$(MY_NODE_NAME)
           envFrom:
