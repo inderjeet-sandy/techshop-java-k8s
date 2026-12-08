@@ -4,6 +4,8 @@ A 3-tier Java demo application deployed on Kubernetes, built to demonstrate ever
 
 **Live on:** EKS (us-west-2) | Spring Boot 3.2 | Java 17 | H2 + Flyway | Micrometer OTLP
 
+> **Apple Silicon note:** All Docker builds must use `--platform linux/amd64` — EKS nodes are x86_64, not ARM64.
+
 ---
 
 ## Architecture
@@ -26,10 +28,11 @@ AWS NodePort / LoadBalancer
 ┌─────────────────────────────────────────────────────────┐
 │  Backend Pods (Spring Boot 3.2 + Java 17)               │
 │                                                         │
-│  JVM startup:  -javaagent:/app/newrelic.jar             │
-│                 └─ premain() runs before main()         │
-│                 └─ class transformers registered        │
-│                 └─ NR agent connects to collector       │
+│  JVM startup:  JAVA_TOOL_OPTIONS=-javaagent:/newrelic-agent/newrelic.jar │
+│                 └─ agent JAR copied by init container at pod start       │
+│                 └─ premain() runs before main()                          │
+│                 └─ class transformers registered                         │
+│                 └─ NR agent connects to collector                        │
 │                                                         │
 │  Instrumentation layers:                                │
 │  ├── @Trace annotations      → APM transaction segments │
@@ -53,16 +56,22 @@ AWS NodePort / LoadBalancer
 namespace: techshop-java
 ├── Deployments
 │   ├── techshop-java-backend   (2 replicas, Spring Boot)
+│   │   └── initContainers: nr-agent-init  (copies newrelic.jar → emptyDir volume)
 │   └── techshop-java-frontend  (2 replicas, Nginx)
 ├── Services
 │   ├── techshop-java-backend-svc  (ClusterIP — internal)
 │   └── techshop-java-frontend-svc (NodePort / LoadBalancer — public)
 ├── ConfigMaps
-│   ├── techshop-java-config    (app config + chaos flags)
+│   ├── techshop-java-config    (app config + chaos flags + ALL NEW_RELIC_* env vars)
 │   ├── nr-extensions-config    (XML instrumentation, hot-reloadable)
-│   └── nginx-config            (proxy + DT header passthrough)
+│   ├── nginx-config            (proxy + DT header passthrough)
+│   └── nr-browser-agent        (Browser snippet JS — NOT in git, manage in cluster)
 ├── Secret
 │   └── newrelic-secret         (license key — never in Git)
+├── Volumes (per backend pod)
+│   ├── nr-agent    (emptyDir — init container writes JAR here, app reads it)
+│   ├── logs        (emptyDir — NR agent log output)
+│   └── nr-extensions (ConfigMap mount — XML instrumentation files)
 └── HorizontalPodAutoscaler
     └── techshop-java-backend-hpa (min 2, max 6 pods)
 ```
@@ -71,14 +80,51 @@ namespace: techshop-java
 
 ## New Relic Instrumentation — What Each Piece Does
 
-### 1. Static Agent Startup (`-javaagent`)
-```dockerfile
-ENTRYPOINT ["java", "-javaagent:/app/newrelic.jar", "-jar", "/app/app.jar"]
+### 1. Init Container Agent Injection
+
+The NR agent JAR is **not baked into the app image**. Instead, a Kubernetes init container copies it to a shared `emptyDir` volume at pod startup:
+
+```yaml
+# k8s/manifests.yaml — backend Deployment spec
+initContainers:
+  - name: nr-agent-init
+    image: newrelic/java-agent:current   # ← change tag here to upgrade
+    command: ["cp", "/usr/agent/newrelic.jar", "/newrelic-agent/newrelic.jar"]
+    volumeMounts:
+      - name: nr-agent
+        mountPath: /newrelic-agent
+
+containers:
+  - name: backend
+    env:
+      - name: JAVA_TOOL_OPTIONS
+        value: >-
+          -javaagent:/newrelic-agent/newrelic.jar
+          -Dnewrelic.config.labels.pod_name=$(MY_POD_NAME)
+          -Dnewrelic.config.labels.node_name=$(MY_NODE_NAME)
+    volumeMounts:
+      - name: nr-agent
+        mountPath: /newrelic-agent
+
+volumes:
+  - name: nr-agent
+    emptyDir: {}
 ```
-The JVM calls `premain()` before `main()`. The NR agent registers bytecode transformers for every framework it recognises (Spring MVC, JDBC, Tomcat). You see this in pod logs:
+
+**How it works:** Kubernetes guarantees all init containers complete before the app container starts. The init container copies `newrelic.jar` into the shared `emptyDir` volume. When the JVM starts, `JAVA_TOOL_OPTIONS` is automatically picked up and the agent loads from `/newrelic-agent/newrelic.jar`.
+
+**Why this matters:**
+
+| Task | Old (baked in image) | New (init container) |
+|------|---------------------|----------------------|
+| Upgrade agent version | Edit Dockerfile, rebuild, push, redeploy | Edit init container image tag, `kubectl apply` |
+| Test auto-attach operator | Impossible — agent always present | Remove `initContainers` block + `-javaagent`, `kubectl apply` |
+| Agent config change | Rebuild image | Edit ConfigMap, `kubectl apply` |
+
+Pod logs still confirm agent load:
 ```
-New Relic Agent: Loading configuration file "/app/newrelic.yml"
 New Relic Agent: com.newrelic.agent.AgentImpl
+New Relic Agent v8.x.x has started
 ```
 
 ### 2. `@Trace` Annotations — Transaction Segments
@@ -175,11 +221,12 @@ NewRelic.getAgent().getInsights().recordCustomEvent("CartAddEvent",
 ```
 
 ### 6. Cardinality Demo Endpoint
-Live recreation of the DigiCert mistake — toggleable at runtime:
+Live recreation of the DigiCert mistake — toggleable at runtime via UI or API:
 ```bash
-# Enable the cardinality bomb
-kubectl set env deployment/techshop-java-backend \
-  TECHSHOP_FEATURE_CARDINALITY_BOMB_ENABLED=true -n techshop-java
+# Enable the cardinality bomb (no pod restart — takes effect immediately)
+curl -s -X POST http://YOUR_HOST/api/chaos \
+  -H "Content-Type: application/json" \
+  -d '{"flag":"cardinality-bomb","enabled":true}'
 
 # Fire a burst of events
 curl -X POST "http://YOUR_HOST/api/cardinality-demo/burst?count=200"
@@ -192,11 +239,46 @@ FACET metricName SINCE 30 minutes ago TIMESERIES 1 minute
 ```
 Wrong mode climbs to 144+ series. Right mode stays flat at 15.
 
-### 7. Pod Metadata on Every Transaction
+### 7. 12-Factor Agent Config — `NEW_RELIC_*` Env Vars
+
+`newrelic.yml` has been **removed entirely** from the repo. All agent configuration comes from environment variables in the K8s ConfigMap, loaded via `envFrom: configMapRef`. This is the production standard — config lives in the platform, not in the image.
+
 ```yaml
-# In K8s deployment spec
+# k8s/manifests.yaml — techshop-java-config ConfigMap
+data:
+  NEW_RELIC_APP_NAME: "TechShop-Java-Backend"
+  NEW_RELIC_LOG_LEVEL: "info"
+  NEW_RELIC_LOG_FILE_NAME: "newrelic_agent.log"
+  NEW_RELIC_LOG_FILE_PATH: "/app/logs"
+  NEW_RELIC_DISTRIBUTED_TRACING_ENABLED: "true"
+  NEW_RELIC_TRANSACTION_TRACER_ENABLED: "true"
+  NEW_RELIC_TRANSACTION_TRACER_THRESHOLD: "200"
+  NEW_RELIC_TRANSACTION_TRACER_RECORD_SQL: "obfuscated"
+  NEW_RELIC_JFR_ENABLED: "true"
+  NEW_RELIC_APPLICATION_LOGGING_ENABLED: "true"
+  NEW_RELIC_APPLICATION_LOGGING_FORWARDING_ENABLED: "true"
+  NEW_RELIC_EXTENSIONS_RELOAD_MODIFIED: "true"
+  # ... (see full list in manifests.yaml)
+```
+
+The license key stays in a K8s Secret and is injected separately:
+```yaml
+env:
+  - name: NEW_RELIC_LICENSE_KEY
+    valueFrom:
+      secretKeyRef:
+        name: newrelic-secret
+        key: license-key
+```
+
+To change any NR setting: edit the ConfigMap value, then `kubectl apply -f k8s/manifests.yaml && kubectl rollout restart deployment/techshop-java-backend -n techshop-java`. No image rebuild needed.
+
+### 8. Pod Metadata on Every Transaction
+```yaml
+# In K8s deployment spec — JAVA_TOOL_OPTIONS wires in both agent and pod labels
 - name: JAVA_TOOL_OPTIONS
   value: >-
+    -javaagent:/newrelic-agent/newrelic.jar
     -Dnewrelic.config.labels.pod_name=$(MY_POD_NAME)
     -Dnewrelic.config.labels.node_name=$(MY_NODE_NAME)
 ```
@@ -205,8 +287,8 @@ Query by pod in NR:
 SELECT * FROM Transaction WHERE pod_name = 'techshop-java-backend-xyz' SINCE 1 hour ago
 ```
 
-### 8. XML Instrumentation (Hot-Reloadable)
-Mounted from a K8s ConfigMap into `/app/extensions`. Instruments third-party code (Flyway, Hibernate) without touching source. Reloads without pod restart because `extensions.reload_modified: true` in `newrelic.yml`.
+### 9. XML Instrumentation (Hot-Reloadable)
+Mounted from a K8s ConfigMap into `/app/extensions`. Instruments third-party code (Flyway, Hibernate) without touching source. Reloads without pod restart because `NEW_RELIC_EXTENSIONS_RELOAD_MODIFIED=true` in the ConfigMap.
 
 ---
 
@@ -223,6 +305,7 @@ techshop-java/
 │       │   ├── TechShopApplication.java                # @EnableAsync, AppStartupEvent
 │       │   ├── config/
 │       │   │   ├── AppConfig.java                      # CORS, async executor, NR request filter
+│       │   │   ├── ChaosConfig.java                    # Runtime-mutable chaos flags (volatile fields)
 │       │   │   └── MetricsConfig.java                  # Micrometer OTLP + cardinality guardrails
 │       │   ├── controller/
 │       │   │   ├── ProductController.java              # GET /api/products
@@ -238,7 +321,6 @@ techshop-java/
 │       │   └── repository/                             # Spring Data repositories
 │       └── resources/
 │           ├── application.properties                  # OTLP endpoint, feature flags
-│           ├── newrelic.yml                            # Agent config (DT, traces, JFR, logs)
 │           ├── logback-newrelic.xml                    # Logs in Context encoder
 │           └── db/migration/V1__initial_schema.sql     # Schema + 12 products seed
 ├── frontend/
@@ -268,7 +350,7 @@ techshop-java/
 | Java JDK | 17 | `brew install openjdk@17` |
 | Node.js | 18+ | for load generator only |
 
-> **Apple Silicon (M1/M2):** Always build with `--platform linux/amd64` for EKS nodes.
+> **Apple Silicon (M1/M2/M3):** Always build with `--platform linux/amd64` for EKS nodes (which are x86_64).
 
 ---
 
@@ -304,8 +386,9 @@ docker build --platform linux/amd64 \
   -t ${AWS_ACCOUNT}.dkr.ecr.${AWS_REGION}.amazonaws.com/techshop-java-frontend:latest .
 ```
 
-> First backend build takes 5-8 minutes (Maven downloads dependencies + newrelic-agent.jar).
+> First backend build takes 5-8 minutes (Maven downloads dependencies).
 > Subsequent builds use Docker layer cache and complete in ~60 seconds.
+> The NR agent JAR is **not** downloaded at build time — it's pulled by the init container at pod startup.
 
 ### 5. Push to ECR
 ```bash
@@ -354,27 +437,71 @@ kubectl get svc techshop-java-frontend-svc -n techshop-java
 
 ## Chaos Engineering
 
-Toggle feature flags live on the running deployment — K8s does a rolling restart with zero downtime.
+Chaos flags are toggled **at runtime with no pod restart** via the UI buttons or the `/api/chaos` endpoint. The flags live in a shared `ChaosConfig` Spring bean with `volatile` fields — the UI calls `POST /api/chaos` which mutates the bean in memory, and all services read from it on every request.
 
+### Via the UI
+
+Click the chaos buttons in the frontend (Slow Checkout, N+1 Queries, Payment Errors, Cardinality Bomb). Each button sends `POST /api/chaos` to the backend and the flag flips immediately.
+
+### Via curl
 ```bash
+BASE=http://YOUR_HOST
+
 # Slow checkout — watch transaction times spike in APM
-kubectl set env deployment/techshop-java-backend \
-  TECHSHOP_FEATURE_SLOW_CHECKOUT_ENABLED=true -n techshop-java
+curl -s -X POST $BASE/api/chaos \
+  -H "Content-Type: application/json" \
+  -d '{"flag":"slow-checkout","enabled":true}'
 
 # N+1 queries — watch DB segment count explode in traces
-kubectl set env deployment/techshop-java-backend \
-  TECHSHOP_FEATURE_N_PLUS_ONE_ENABLED=true -n techshop-java
+curl -s -X POST $BASE/api/chaos \
+  -H "Content-Type: application/json" \
+  -d '{"flag":"n-plus-one","enabled":true}'
 
 # Payment errors — watch error rate climb in Error Analytics
-kubectl set env deployment/techshop-java-backend \
-  TECHSHOP_FEATURE_PAYMENT_ERRORS_ENABLED=true -n techshop-java
+curl -s -X POST $BASE/api/chaos \
+  -H "Content-Type: application/json" \
+  -d '{"flag":"payment-errors","enabled":true}'
 
 # Cardinality bomb — recreate DigiCert's mistake live
-kubectl set env deployment/techshop-java-backend \
-  TECHSHOP_FEATURE_CARDINALITY_BOMB_ENABLED=true -n techshop-java
+curl -s -X POST $BASE/api/chaos \
+  -H "Content-Type: application/json" \
+  -d '{"flag":"cardinality-bomb","enabled":true}'
+
+# Verify current state of all flags
+curl -s $BASE/api/chaos | python3 -m json.tool
 ```
 
-Turn anything off by setting the same flag to `false`.
+Turn anything off by setting `"enabled": false`. Each toggle is also recorded as a `ChaosToggleEvent` in NR for observability.
+
+### How it works under the hood
+
+```java
+// ChaosConfig.java — shared @Component bean, volatile fields for thread safety
+@Component
+public class ChaosConfig {
+    @Value("${techshop.feature.slow-checkout-enabled:false}")
+    private volatile boolean slowCheckoutEnabled;
+    // ...
+
+    public boolean toggle(String flag, boolean enabled) {
+        switch (flag) {
+            case "slow-checkout": slowCheckoutEnabled = enabled; break;
+            // ...
+        }
+        return enabled;
+    }
+}
+
+// HealthController.java — POST /api/chaos mutates the shared bean
+chaosConfig.toggle(flag, enabled);  // takes effect on the NEXT request to any service
+
+// OrderService.java — reads live from the bean, not from @Value
+if (chaosConfig.isSlowCheckoutEnabled()) {
+    sleep(2000 + random.nextInt(3000));
+}
+```
+
+> **Why not `kubectl set env`?** Environment variables are injected at pod startup — changing them requires a rolling restart (30-90 seconds downtime). The `ChaosConfig` bean approach is instant and works across all replicas independently.
 
 ---
 
