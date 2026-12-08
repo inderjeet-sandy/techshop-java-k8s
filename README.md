@@ -473,6 +473,15 @@ curl -s $BASE/api/chaos | python3 -m json.tool
 
 Turn anything off by setting `"enabled": false`. Each toggle is also recorded as a `ChaosToggleEvent` in NR for observability.
 
+### What triggers each flag
+
+| Flag | Triggered by | Notes |
+|------|-------------|-------|
+| Slow Checkout | Checkout | Every checkout takes 2-5s instead of ~100ms — 100% reproducible |
+| Payment Errors | Checkout | 5% random chance per checkout — need volume to see reliably |
+| N+1 Queries | Any product page load | Clicking category filters also triggers it — 12 queries instead of 1 |
+| Cardinality Bomb | Instant on button click | UI fires `POST /api/cardinality-demo/burst?count=200` immediately; subsequent product views add more |
+
 ### How it works under the hood
 
 ```java
