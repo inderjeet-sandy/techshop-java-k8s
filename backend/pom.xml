@@ -109,29 +109,12 @@
                 </configuration>
             </plugin>
 
-            <!-- Downloads newrelic-agent.jar into target/ during build -->
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-dependency-plugin</artifactId>
-                <executions>
-                    <execution>
-                        <id>download-newrelic-agent</id>
-                        <phase>prepare-package</phase>
-                        <goals><goal>copy</goal></goals>
-                        <configuration>
-                            <artifactItems>
-                                <artifactItem>
-                                    <groupId>com.newrelic.agent.java</groupId>
-                                    <artifactId>newrelic-agent</artifactId>
-                                    <version>${newrelic.version}</version>
-                                    <destFileName>newrelic.jar</destFileName>
-                                </artifactItem>
-                            </artifactItems>
-                            <outputDirectory>${project.build.directory}</outputDirectory>
-                        </configuration>
-                    </execution>
-                </executions>
-            </plugin>
+            <!-- newrelic-agent.jar is no longer downloaded here.
+                 It is injected at pod startup by the nr-agent-init init container
+                 (see k8s/manifests.yaml). To change agent version: update the
+                 init container image tag in the manifest and kubectl apply — no
+                 rebuild needed. The newrelic-api compile dependency above is kept
+                 so NewRelic.* API calls compile correctly. -->
         </plugins>
     </build>
 </project>
