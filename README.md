@@ -88,8 +88,8 @@ The NR agent JAR is **not baked into the app image**. Instead, a Kubernetes init
 # k8s/manifests.yaml — backend Deployment spec
 initContainers:
   - name: nr-agent-init
-    image: newrelic/java-agent:current   # ← change tag here to upgrade
-    command: ["cp", "/usr/agent/newrelic.jar", "/newrelic-agent/newrelic.jar"]
+    image: newrelic/newrelic-java-init:latest   # ← change tag here to upgrade (e.g. 9.5.0)
+    command: ["cp", "/newrelic-instrumentation/newrelic-agent.jar", "/newrelic-agent/newrelic.jar"]
     volumeMounts:
       - name: nr-agent
         mountPath: /newrelic-agent

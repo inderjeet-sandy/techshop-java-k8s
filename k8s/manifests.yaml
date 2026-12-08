@@ -142,8 +142,8 @@ spec:
       # run without any NR agent (e.g. for auto-attach operator testing).
       initContainers:
         - name: nr-agent-init
-          image: newrelic/java-agent:current
-          command: ["cp", "/usr/agent/newrelic.jar", "/newrelic-agent/newrelic.jar"]
+          image: newrelic/newrelic-java-init:latest
+          command: ["cp", "/newrelic-instrumentation/newrelic-agent.jar", "/newrelic-agent/newrelic.jar"]
           volumeMounts:
             - name: nr-agent
               mountPath: /newrelic-agent
