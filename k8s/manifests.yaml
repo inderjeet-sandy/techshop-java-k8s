@@ -143,7 +143,7 @@ spec:
       initContainers:
         - name: nr-agent-init
           image: newrelic/newrelic-java-init:latest
-          command: ["cp", "/newrelic-instrumentation/newrelic-agent.jar", "/newrelic-agent/newrelic.jar"]
+          command: ["cp", "/newrelic-agent.jar", "/newrelic-agent/newrelic.jar"]
           volumeMounts:
             - name: nr-agent
               mountPath: /newrelic-agent
